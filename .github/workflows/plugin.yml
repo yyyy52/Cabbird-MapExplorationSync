@@ -44,6 +44,9 @@ jobs:
           $arguments = @{}
           if ($env:GITHUB_REF_TYPE -eq 'tag') { $arguments.Tag = $env:GITHUB_REF_NAME }
           ./tools/package.ps1 @arguments
+      - name: Build installer and source archives
+        shell: pwsh
+        run: python tools/package_dist.py --package .build/windows-vs2022/packages/MapExplorationSync --out dist
       - uses: actions/upload-artifact@v4
         with:
           name: plugin-windows-x64
