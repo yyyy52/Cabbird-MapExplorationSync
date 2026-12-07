@@ -1,0 +1,24 @@
+[
+  {
+    "Name": "Map Exploration Sync",
+    "InternalName": "io.github.yyyy52.map-exploration-sync",
+    "Version": "0.10.0",
+    "Author": "yyyy52",
+    "Punchline": "Read-only map exploration completion sync for APbetterMap",
+    "Description": "Syncs permanent map exploration completion states to APbetterMap in real time; exports a progress JSON as fallback.",
+    "Games": [
+      "ap"
+    ],
+    "ApiMajor": 1,
+    "Tags": [
+      "map",
+      "progress",
+      "sync"
+    ],
+    "RepoUrl": "https://github.com/yyyy52/Cabbird-MapExplorationSync",
+    "IconUrl": "",
+    "DownloadLinkInstall": "https://github.com/yyyy52/Cabbird-MapExplorationSync/releases/download/v0.10.0/io.github.yyyy52.map-exploration-sync-0.10.0.zip",
+    "DownloadLinkUpdate": "https://github.com/yyyy52/Cabbird-MapExplorationSync/releases/download/v0.10.0/io.github.yyyy52.map-exploration-sync-0.10.0.zip",
+    "AcceptsFeedback": true
+  }
+]

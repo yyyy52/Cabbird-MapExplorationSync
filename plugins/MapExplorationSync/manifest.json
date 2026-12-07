@@ -1,0 +1,78 @@
+{
+  "schemaVersion": 2,
+  "id": "io.github.yyyy52.map-exploration-sync",
+  "name": "Map Exploration Sync",
+  "description": "Syncs permanent map exploration completion states to APbetterMap in real time; exports a progress JSON as fallback.",
+  "author": "yyyy52",
+  "license": "AGPL-3.0-only",
+  "version": "0.10.0",
+  "entry": "plugin.dll",
+  "api": {
+    "major": 1,
+    "minMinor": 0,
+    "maxMinor": 0
+  },
+  "games": [
+    "ap"
+  ],
+  "builds": [
+    "ap-*"
+  ],
+  "loadPhase": "game-ready",
+  "services": [
+    {
+      "id": "cabbird.config",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.core",
+      "minVersion": 1,
+      "optional": true
+    },
+    {
+      "id": "cabbird.ui",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.window",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.scheduler",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.unity.il2cpp",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.runtime-info",
+      "minVersion": 1,
+      "optional": true
+    },
+    {
+      "id": "cabbird.plugin-state",
+      "minVersion": 1,
+      "optional": true
+    },
+    {
+      "id": "cabbird.localization",
+      "minVersion": 1,
+      "optional": true
+    },
+    {
+      "id": "cabbird.unity.player",
+      "minVersion": 1,
+      "optional": true
+    }
+  ],
+  "capabilities": [
+    "ui",
+    "ui-window",
+    "scheduler",
+    "unity-il2cpp",
+    "configuration",
+    "runtime-info",
+    "unity-player-snapshot"
+  ]
+}

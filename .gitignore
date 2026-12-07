@@ -1,0 +1,9 @@
+.build/
+.temp/
+.local/
+dist/
+CMakeUserPresets.json
+.vs/
+.vscode/
+__pycache__/
+*.pyc

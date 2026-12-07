@@ -1,0 +1,13 @@
+Map Exploration Sync
+Copyright (C) 2026 yyyy52
+
+This project is licensed under the GNU Affero General Public License v3.0
+only (AGPL-3.0-only). See LICENSE.
+
+It consumes the public Cabbird SDK and is designed for the Cabbird plugin
+platform. It contains no Cabbird host source code. The read-only completion
+concepts and SDK usage were informed by Cabbird's AGPL-3.0-only Collectibles
+plugin.
+
+Project scaffolding based on CabbirdPluginTemplate
+(https://github.com/CabbirdAP/CabbirdPluginTemplate, AGPL-3.0-only).
