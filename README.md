@@ -223,7 +223,8 @@ JSON/CSV 作为备用。若某个类别没有在 APbetterMap 图层里开启，�
 2. 按 `Insert` 打开 Cabbird，启用「Map Exploration Sync」。
 3. 点击「扫描当前地图」。区域会自动按当前世界 ID 匹配；识别不了时手动点
    「新芽山谷 / 弗利斯城邦 / 夏露露村」再扫描。
-4. 查看类别统计和导出选项。
+4. 查看类别统计、点位明细和导出选项。点位明细可按状态、类别、名称筛选，
+   并显示每个点的判定来源和 APbetterMap 同步状态。
 5. 点击「导出 APbetterMap 进度 + 状态报告」。即使当前没有完成点，也会生成
    一份空的进度 JSON 和完整的逐点状态 CSV。
 6. 打开 APbetterMap 原版，点顶栏 `💾` → 「导入进度文件」，选择导出的 JSON。
@@ -237,6 +238,21 @@ JSON/CSV 作为备用。若某个类别没有在 APbetterMap 图层里开启，�
 ```
 
 插件窗口会显示完整路径。
+
+## 点位明细与同步状态
+
+扫描完成后，插件窗口会列出当前扫描范围内的每个点：
+
+- **状态**：已完成、未完成、无记录、查询失败；无记录会附带原因。
+- **来源**：ServerMap、玩法状态、宝箱对象、父奖励推断、子箱未加载。
+- **同步**：已同步、待同步、被拒绝、同步失败、无令牌。
+
+可以按状态按钮筛选，用“上一类/下一类”切换类别，用搜索框查找名称或
+APbetterMap ID。每页 40 个点，翻页不会重新扫描。
+
+“已完成”只表示游戏判定完成；是否已经写进 APbetterMap 要看“同步”列。
+被拒绝通常是 APbetterMap 对应图层未开启；同步失败会保留在列表里，重试或
+重新扫描后可再次写入。
 
 ## 兼容性与已知限制
 
@@ -299,13 +315,14 @@ APbetterMap 手机同步开启
 
 - 索引：16,433 行，`source=CN-PC-3217420`；`tools/test_index.py` 通过
 - 构建：Windows x64 / Visual Studio 2022 / Cabbird SDK 1.2.1；`cabbird-plugin validate` 通过
-- i18n：Cabbird `check_plugin_i18n.ps1` 通过（120 个 key）
+- i18n：Cabbird `check_plugin_i18n.ps1` 通过（164 个 key）
 - 运行库：动态 MSVC CRT（/MD，Cabbird 手动映射要求）；需要 VC++ 2015-2022 x64 运行库
 - 插件包：`plugin.dll`、`manifest.json`、`assets`、`locales`；release ZIP 根目录正确
 - 安装器：`Install.ps1` / `Test-Install.ps1` 在本机实测通过
 - 插件 ID：`io.github.yyyy52.map-exploration-sync`，`cabbird-plugin validate` 通过
-- 实机启动：旧 ID 的 0.10.0 曾在 Cabbird 1.2.1 中加载为 active；新 ID 版本已完成构建和校验，待下次启动游戏确认
-- 交互验证：路径输入、连接检测、扫描结果需要用户在游戏内最后确认一次
+- 新功能：点位明细、状态/类别/搜索筛选、逐点同步状态、版本兼容信息
+- 实机启动：0.10.0 曾在 Cabbird 1.2.1 中加载为 active；0.11.0 已完成构建和校验，待下次启动游戏确认
+- 交互验证：点位明细筛选、同步状态、路径输入和连接检测需要用户在游戏内最后确认
 
 ## 许可
 

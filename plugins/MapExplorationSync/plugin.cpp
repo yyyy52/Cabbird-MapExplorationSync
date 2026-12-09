@@ -30,6 +30,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <cctype>
 #include <ctime>
 #include <deque>
 #include <mutex>
@@ -192,6 +193,31 @@ std::string CsvCell(std::string_view value) {
 enum class Command { None, Scan, Export, Diagnostics };
 enum class Phase { Idle, Scanning, Ready, Failed };
 
+enum class DetailStatusFilter : int {
+    All = 0,
+    Complete,
+    Incomplete,
+    Unknown,
+    Failed,
+};
+
+struct DetailFilter {
+    DetailStatusFilter status{DetailStatusFilter::All};
+    std::string category;
+    std::string search;
+    std::uint32_t page{};
+};
+
+struct DetailRow {
+    std::string category;
+    std::string name;
+    std::string map_id;
+    std::string ap_id;
+    std::string status;
+    std::string sync;
+    std::string source;
+};
+
 struct CategoryCount {
     std::string category;
     std::uint32_t total{};
@@ -203,20 +229,6 @@ struct CategoryCount {
     std::uint32_t unknown_no_map_row{};
     std::uint32_t unknown_not_in_collection{};
     std::uint32_t unknown_unclassified{};
-    std::uint32_t server_points_total{};
-    std::uint32_t server_points_unknown{};
-    bool server_partial{};
-    std::string scene_warning;
-    std::string diagnostics_path;
-    std::string ap_root;
-    std::string ap_error;
-    std::string ap_version;
-    std::string ap_source;
-    std::string ap_health;
-    std::string ap_filters_disabled;
-    bool ap_token_present{};
-    bool ap_health_ok{};
-    int ap_port{};
     std::uint32_t unavailable{};
 };
 
@@ -266,6 +278,18 @@ struct Model {
     std::vector<std::pair<std::string, std::uint32_t>> unsupported_categories;
     std::string export_path;
     std::string report_path;
+    std::string plugin_version;
+    std::string cabbird_version;
+    std::string index_source;
+    std::vector<DetailRow> details;
+    std::uint32_t detail_total{};
+    std::uint32_t detail_page{};
+    std::uint32_t detail_pages{};
+    std::uint32_t detail_synced{};
+    std::uint32_t detail_pending{};
+    std::uint32_t detail_rejected{};
+    std::uint32_t detail_failed{};
+    std::uint32_t detail_no_token{};
 };
 
 struct PendingExport {
@@ -300,6 +324,7 @@ struct Context {
     std::string plugin_root;
     std::string state_directory;
     std::string load_error;
+    std::string cabbird_version;
     bool index_ready{};
 
     Index index;
@@ -349,6 +374,10 @@ struct Context {
     std::string apbettermap_path;
     std::string apbettermap_text;
     std::string apbettermap_error;
+    std::uint64_t apbettermap_generation{};
+    std::string ap_done_region;
+    std::uint64_t ap_done_generation{};
+    std::set<std::string> ap_done_ids;
     ApbetterMapLocation ap_location;
     std::vector<std::pair<std::string, bool>> ap_filters;
     std::string configured_ap_path;
@@ -378,8 +407,16 @@ struct Context {
     std::string diagnostics_error;
     std::atomic<std::uint32_t> sync_rejected{};
     std::set<std::string> sent_done;
+    std::set<std::string> synced_done;
+    std::set<std::string> rejected_done;
+    std::set<std::string> failed_done;
     std::deque<std::pair<std::string, std::string>> done_queue;
     std::mutex done_mutex;
+    std::atomic<std::shared_ptr<const DetailFilter>> detail_filter;
+    std::array<char, 128> detail_search_buffer{};
+    std::atomic_bool detail_filter_dirty{};
+    std::atomic_bool detail_reset_requested{};
+    std::atomic_bool sync_ui_dirty{};
     std::chrono::steady_clock::time_point next_child_scan{};
     std::size_t scan_cursor{};
     std::uint32_t consecutive_failures{};
@@ -472,6 +509,226 @@ std::string CompletionText(Context& c, Completion completion) {
     return c.text.Text("status.no_record", "No record");
 }
 
+std::string UnknownReasonText(Context& c, UnknownReason reason) {
+    switch (reason) {
+        case UnknownReason::NoServerRecord:
+            return c.text.Text("reason.no_record", "No server record");
+        case UnknownReason::NotActive:
+            return c.text.Text("reason.not_active", "Not active or not spawned");
+        case UnknownReason::NoMapRow:
+            return c.text.Text("reason.no_map_row", "Not in the current map object table");
+        case UnknownReason::NotInCollection:
+            return c.text.Text("reason.not_in_collection", "Not in the current collection list");
+        case UnknownReason::Unavailable:
+            return c.text.Text("reason.unavailable", "Cannot determine");
+        case UnknownReason::None:
+            break;
+    }
+    return c.text.Text("reason.unclassified", "Unclassified");
+}
+
+std::set<std::string> ParseDoneIds(std::string_view text, std::string_view region) {
+    std::set<std::string> ids;
+    if (text.empty() || region.empty()) return ids;
+    const auto done_at = text.find("\"done\"");
+    if (done_at == std::string_view::npos) return ids;
+    const auto region_at = text.find("\"" + std::string(region) + "\"", done_at);
+    if (region_at == std::string_view::npos) return ids;
+    const auto open = text.find('[', region_at);
+    if (open == std::string_view::npos) return ids;
+    const auto close = text.find(']', open);
+    if (close == std::string_view::npos) return ids;
+    const auto body = text.substr(open + 1, close - open - 1);
+    std::size_t pos{};
+    while ((pos = body.find('"', pos)) != std::string_view::npos) {
+        const auto end = body.find('"', pos + 1);
+        if (end == std::string_view::npos) break;
+        ids.emplace(body.substr(pos + 1, end - pos - 1));
+        pos = end + 1;
+    }
+    return ids;
+}
+
+constexpr std::uint32_t kDetailPageSize = 40;
+
+bool ContainsInsensitive(std::string_view haystack, std::string_view needle) {
+    if (needle.empty()) return true;
+    const auto it = std::search(haystack.begin(), haystack.end(),
+        needle.begin(), needle.end(), [](char left, char right) {
+            return std::tolower(static_cast<unsigned char>(left)) ==
+                std::tolower(static_cast<unsigned char>(right));
+        });
+    return it != haystack.end();
+}
+
+bool DetailStatusMatches(DetailStatusFilter filter, Completion completion) {
+    switch (filter) {
+        case DetailStatusFilter::All: return true;
+        case DetailStatusFilter::Complete: return completion == Completion::Complete;
+        case DetailStatusFilter::Incomplete: return completion == Completion::Incomplete;
+        case DetailStatusFilter::Unknown: return completion == Completion::Unknown;
+        case DetailStatusFilter::Failed: return completion == Completion::Unavailable;
+    }
+    return true;
+}
+
+enum class SyncState { NotComplete, Synced, Rejected, NoToken, Failed, Pending };
+
+SyncState ClassifySync(bool complete, std::string_view ap_id,
+                       const std::set<std::string>& ap_done,
+                       const std::set<std::string>& synced,
+                       const std::set<std::string>& rejected,
+                       const std::set<std::string>& failed,
+                       bool has_token, bool sync_failed) {
+    if (!complete) return SyncState::NotComplete;
+    if (ap_done.count(std::string(ap_id)) || synced.count(std::string(ap_id)))
+        return SyncState::Synced;
+    if (rejected.count(std::string(ap_id))) return SyncState::Rejected;
+    if (failed.count(std::string(ap_id))) return SyncState::Failed;
+    if (!has_token) return SyncState::NoToken;
+    if (sync_failed) return SyncState::Failed;
+    return SyncState::Pending;
+}
+
+std::string SyncStateText(Context& c, SyncState state) {
+    switch (state) {
+        case SyncState::NotComplete:
+            return c.text.Text("details.sync.not_complete", "-");
+        case SyncState::Synced:
+            return c.text.Text("details.sync.synced", "Synced");
+        case SyncState::Rejected:
+            return c.text.Text("details.sync.rejected", "Rejected");
+        case SyncState::NoToken:
+            return c.text.Text("details.sync.no_token", "No token");
+        case SyncState::Failed:
+            return c.text.Text("details.sync.failed", "Sync failed");
+        case SyncState::Pending:
+            return c.text.Text("details.sync.pending", "Pending");
+    }
+    return c.text.Text("details.sync.pending", "Pending");
+}
+
+std::string DetailStatusText(Context& c, Completion completion, UnknownReason reason,
+                             bool child_not_loaded) {
+    if (child_not_loaded) {
+        return c.text.Text("status.no_record", "No record") + " \u00B7 " +
+            c.text.Text("details.not_loaded", "not loaded");
+    }
+    auto text = CompletionText(c, completion);
+    if (completion == Completion::Unknown)
+        text += " \u00B7 " + UnknownReasonText(c, reason);
+    return text;
+}
+
+struct DetailRef {
+    const apbridge::Point* point{};
+    Completion completion{Completion::Unknown};
+    UnknownReason reason{UnknownReason::None};
+    bool child{};
+    bool inferred{};
+    bool child_not_loaded{};
+    bool playable{};
+};
+
+void BuildDetails(Context& c, Model& model, const DetailFilter& filter,
+                  const std::set<std::string>& ap_done,
+                  const std::set<std::string>& synced,
+                  const std::set<std::string>& rejected,
+                  const std::set<std::string>& failed,
+                  bool has_token, bool sync_failed) {
+    const Region* region = c.index.Get(c.scan_region_id);
+    if (!region) return;
+    const std::string child_category = c.text.Text("category.child_chest", "Chest (child)");
+    std::vector<DetailRef> matched;
+    const auto scanned = std::min({c.scan_cursor, c.scan_results.size(),
+                                   c.scan_candidates.size()});
+    for (std::size_t i = 0; i < scanned; ++i) {
+        const auto& candidate = *c.scan_candidates[i];
+        const auto completion = c.scan_results[i];
+        const auto reason = i < c.scan_unknown_reasons.size()
+            ? c.scan_unknown_reasons[i] : UnknownReason::None;
+        bool playable = false;
+        for (const auto& point : candidate.points) {
+            if (point.policy == apbridge::Policy::Playable && point.playable_id > 0) {
+                playable = true;
+                break;
+            }
+        }
+        for (const auto& point : candidate.points) {
+            if (!PolicyEnabled(c, point.policy)) continue;
+            const bool search_match = filter.search.empty() ||
+                ContainsInsensitive(point.name, filter.search) ||
+                ContainsInsensitive(point.ap_id, filter.search) ||
+                ContainsInsensitive(point.category, filter.search);
+            if (!filter.category.empty() && point.category != filter.category) continue;
+            if (!DetailStatusMatches(filter.status, completion) || !search_match) continue;
+            matched.push_back({&point, completion, reason, false, false, false, playable});
+        }
+    }
+    if (c.include_chests.load(std::memory_order_relaxed) &&
+        c.child_chest_results.size() == region->child_chests.size()) {
+        for (std::size_t i = 0; i < region->child_chests.size(); ++i) {
+            const bool inferred = i < c.child_chest_inferred.size() &&
+                c.child_chest_inferred[i];
+            const bool is_matched = i < c.child_chest_matched.size() &&
+                c.child_chest_matched[i];
+            const auto completion = inferred ? Completion::Complete
+                : (is_matched ? c.child_chest_results[i] : Completion::Unknown);
+            const bool child_not_loaded = !inferred && !is_matched;
+            const auto& point = region->child_chests[i];
+            const bool search_match = filter.search.empty() ||
+                ContainsInsensitive(point.name, filter.search) ||
+                ContainsInsensitive(point.ap_id, filter.search) ||
+                ContainsInsensitive(child_category, filter.search);
+            if (!filter.category.empty() && child_category != filter.category) continue;
+            if (!DetailStatusMatches(filter.status, completion) || !search_match) continue;
+            matched.push_back({&point, completion, UnknownReason::None, true,
+                               inferred, child_not_loaded, false});
+        }
+    }
+
+    model.detail_total = static_cast<std::uint32_t>(matched.size());
+    model.detail_pages = matched.empty() ? 1u :
+        (model.detail_total + kDetailPageSize - 1) / kDetailPageSize;
+    const auto page = std::min(filter.page, model.detail_pages - 1);
+    model.detail_page = page;
+    const auto begin = static_cast<std::size_t>(page) * kDetailPageSize;
+    const auto end = std::min(begin + kDetailPageSize, matched.size());
+    for (std::size_t i = 0; i < matched.size(); ++i) {
+        const auto& ref = matched[i];
+        const auto state = ClassifySync(ref.completion == Completion::Complete,
+            ref.point->ap_id, ap_done, synced, rejected, failed, has_token, sync_failed);
+        switch (state) {
+            case SyncState::Synced: ++model.detail_synced; break;
+            case SyncState::Rejected: ++model.detail_rejected; break;
+            case SyncState::NoToken: ++model.detail_no_token; break;
+            case SyncState::Failed: ++model.detail_failed; break;
+            case SyncState::Pending: ++model.detail_pending; break;
+            case SyncState::NotComplete: break;
+        }
+        if (i < begin || i >= end) continue;
+        DetailRow row;
+        row.category = ref.child ? child_category : ref.point->category;
+        row.name = ref.point->name;
+        row.map_id = ref.point->map_id ? std::to_string(ref.point->map_id) : "-";
+        row.ap_id = ref.point->ap_id;
+        row.status = DetailStatusText(c, ref.completion, ref.reason, ref.child_not_loaded);
+        row.sync = SyncStateText(c, state);
+        if (ref.child) {
+            row.source = ref.inferred
+                ? c.text.Text("details.source.inferred", "Inferred (rewards claimed)")
+                : (ref.child_not_loaded
+                    ? c.text.Text("details.source.child_unloaded", "Chest child (not loaded)")
+                    : c.text.Text("details.source.chest", "Chest object"));
+        } else if (ref.playable) {
+            row.source = c.text.Text("details.source.playable", "Playable");
+        } else {
+            row.source = c.text.Text("details.source.server", "ServerMap");
+        }
+        model.details.push_back(std::move(row));
+    }
+}
+
 std::string ChoiceRegion(int choice) {
     switch (choice) {
         case 1: return "xysg";
@@ -492,6 +749,9 @@ std::shared_ptr<Model> BuildModel(Context& c, Phase phase, std::string message) 
     auto model = std::make_shared<Model>();
     model->phase = phase;
     model->message = std::move(message);
+    model->plugin_version = std::string(kPluginVersion);
+    model->cabbird_version = c.cabbird_version;
+    model->index_source = c.index.SourceVersion();
     if (!c.scan_region_id.empty()) model->region = RegionLabel(c, c.scan_region_id);
     const Region* region = c.index.Get(c.scan_region_id);
     if (!region) return model;
@@ -634,6 +894,36 @@ std::shared_ptr<Model> BuildModel(Context& c, Phase phase, std::string message) 
             model->ap_filters_disabled += FilterGroupLabel(c, group);
         }
     }
+    if (phase == Phase::Ready && !c.scan_candidates.empty() &&
+        c.scan_cursor >= c.scan_candidates.size()) {
+        std::set<std::string> ap_done_ids;
+        {
+            std::lock_guard lock(c.ap_ui_mutex);
+            if (!c.scan_region_id.empty()) {
+                if (c.ap_done_region != c.scan_region_id ||
+                    c.ap_done_generation != c.apbettermap_generation) {
+                    c.ap_done_region = c.scan_region_id;
+                    c.ap_done_generation = c.apbettermap_generation;
+                    c.ap_done_ids = ParseDoneIds(c.apbettermap_text, c.scan_region_id);
+                }
+                ap_done_ids = c.ap_done_ids;
+            }
+        }
+        std::set<std::string> synced_done;
+        std::set<std::string> rejected_done;
+        std::set<std::string> failed_done;
+        {
+            std::lock_guard lock(c.done_mutex);
+            synced_done = c.synced_done;
+            rejected_done = c.rejected_done;
+            failed_done = c.failed_done;
+        }
+        const bool sync_failed = c.sync_failed.load(std::memory_order_relaxed);
+        auto filter = c.detail_filter.load(std::memory_order_acquire);
+        if (!filter) filter = std::make_shared<const DetailFilter>();
+        BuildDetails(c, *model, *filter, ap_done_ids, synced_done, rejected_done,
+                     failed_done, model->ap_token_present, sync_failed);
+    }
     {
         std::lock_guard lock(c.ap_health_mutex);
         model->ap_health_ok = c.ap_health_ok;
@@ -705,6 +995,13 @@ void Publish(Context& c, std::shared_ptr<const Model> model) {
     c.model.store(std::move(model), std::memory_order_release);
 }
 
+void Republish(Context& c) {
+    const auto previous = c.model.load(std::memory_order_acquire);
+    const auto phase = previous ? previous->phase : Phase::Idle;
+    const auto message = previous ? previous->message : std::string{};
+    Publish(c, BuildModel(c, phase, message));
+}
+
 void Fail(Context& c, std::string message) {
     c.scanning = false;
     c.command.store(Command::None, std::memory_order_release);
@@ -742,6 +1039,9 @@ void BeginScan(Context& c) {
     c.consecutive_failures = 0;
     c.publish_counter = 0;
     c.probe = WorldProbe{};
+    c.detail_filter.store(std::make_shared<const DetailFilter>(), std::memory_order_release);
+    c.detail_reset_requested.store(true, std::memory_order_release);
+    c.detail_filter_dirty.store(false, std::memory_order_release);
     c.command.store(Command::None, std::memory_order_release);
     Publish(c, BuildModel(c, Phase::Scanning, Localized(c, "scan.reading_world", "Reading current world...")));
 }
@@ -1506,6 +1806,7 @@ void CABBIRD_CALL DiagnosticsTask(void* raw, CabbirdGenerationHandleV1) noexcept
     out << "time=" << Timestamp() << "\n";
     out << "plugin_directory=" << c.plugin_directory << "\n";
     out << "plugin_root=" << c.plugin_root << "\n";
+    out << "cabbird_version=" << c.cabbird_version << "\n";
     out << "state_directory=" << c.state_directory << "\n";
     out << "config_schema=" << kSettingsSchemaId << "\n";
     out << "ap_root=" << c.ap_location.root << "\n";
@@ -1556,6 +1857,12 @@ void CABBIRD_CALL DiagnosticsTask(void* raw, CabbirdGenerationHandleV1) noexcept
                 << " complete=" << row.complete << " incomplete=" << row.incomplete
                 << " unknown=" << row.unknown << " unavailable=" << row.unavailable << "\n";
         }
+        out << "details_total=" << model->detail_total
+            << " synced=" << model->detail_synced
+            << " pending=" << model->detail_pending
+            << " rejected=" << model->detail_rejected
+            << " failed=" << model->detail_failed
+            << " no_token=" << model->detail_no_token << "\n";
     }
             out.flush();
             c.diagnostics_path = out.good() ? PathToUtf8(path) : std::string{};
@@ -1606,8 +1913,11 @@ void QueueDone(Context& c, const std::string& region, const std::string& id) {
     {
         std::lock_guard lock(c.done_mutex);
         if (!c.sent_done.insert(id).second) return;
+        c.rejected_done.erase(id);
+        c.failed_done.erase(id);
         c.done_queue.emplace_back(region, id);
     }
+    c.sync_ui_dirty.store(true, std::memory_order_release);
     if (c.sync_worker.exchange(true, std::memory_order_acq_rel)) return;
     CabbirdGenerationHandleV1 task{};
     const auto status = c.scheduler->schedule(c.scheduler->user, 0, [](void* raw,
@@ -1633,11 +1943,21 @@ void QueueDone(Context& c, const std::string& region, const std::string& id) {
             if (apbridge::PostDone(context.ap_lan_token, context.ap_lan_port,
                     action.first, action.second, http_status, error)) {
                 ++sent;
+                std::lock_guard lock(context.done_mutex);
+                context.synced_done.insert(action.second);
+                context.rejected_done.erase(action.second);
+                context.failed_done.erase(action.second);
             } else {
                 ++failed;
                 last_error = error;
-                if (http_status == 404)
+                if (http_status == 404) {
                     context.sync_rejected.fetch_add(1, std::memory_order_release);
+                    std::lock_guard lock(context.done_mutex);
+                    context.rejected_done.insert(action.second);
+                    context.failed_done.erase(action.second);
+                    context.sent_done.erase(action.second);
+                    continue;
+                }
                 if (http_status == 0 || http_status == 403) {
                     context.sync_failed.store(true, std::memory_order_release);
                     std::lock_guard lock(context.done_mutex);
@@ -1646,6 +1966,9 @@ void QueueDone(Context& c, const std::string& region, const std::string& id) {
                 }
                 std::lock_guard lock(context.done_mutex);
                 context.sent_done.erase(action.second);
+                context.synced_done.erase(action.second);
+                context.rejected_done.erase(action.second);
+                context.failed_done.insert(action.second);
             }
             Sleep(10);
         }
@@ -1655,6 +1978,7 @@ void QueueDone(Context& c, const std::string& region, const std::string& id) {
                 (last_error.empty() ? "" : " last=" + last_error);
             context.core->log(context.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
         }
+        context.sync_ui_dirty.store(true, std::memory_order_release);
         context.sync_worker.store(false, std::memory_order_release);
     }, &c, &task);
     if (!Succeeded(status)) {
@@ -1774,6 +2098,8 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             c.playable_reward_cache.clear();
             c.scan_cursor = 0;
             c.probe = WorldProbe{};
+            c.detail_filter.store(std::make_shared<const DetailFilter>(), std::memory_order_release);
+            c.detail_reset_requested.store(true, std::memory_order_release);
             Publish(c, BuildModel(c, Phase::Idle, Localized(c, "scan.region_switched", "Region changed; scan again")));
         }
         if (c.policy_dirty.exchange(false, std::memory_order_acq_rel) && !c.scanning) {
@@ -1789,6 +2115,10 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                 Publish(c, std::move(model));
             }
         }
+
+        const bool detail_dirty = c.detail_filter_dirty.exchange(false);
+        const bool sync_dirty = c.sync_ui_dirty.exchange(false);
+        if (!c.scanning && (detail_dirty || sync_dirty)) Republish(c);
 
         switch (c.command.exchange(Command::None, std::memory_order_acq_rel)) {
             case Command::Scan: BeginScan(c); break;
@@ -1845,7 +2175,13 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             !c.ap_health_worker.load(std::memory_order_acquire) &&
             c.sync_retry.exchange(false, std::memory_order_acq_rel)) {
             c.sync_failed.store(false, std::memory_order_release);
-            c.sent_done.clear();
+            {
+                std::lock_guard lock(c.done_mutex);
+                c.sent_done.clear();
+                c.synced_done.clear();
+                c.rejected_done.clear();
+                c.failed_done.clear();
+            }
             c.ap_health_requested.store(true, std::memory_order_release);
             QueueAllDone(c);
         }
@@ -1919,6 +2255,160 @@ void DrawCategoryTable(Context& c, const CabbirdUiServiceV1* ui, const Model& mo
     ui->end_table(ui->user);
 }
 
+void DrawDetailsSection(Context& c, const CabbirdUiServiceV1* ui, const Model& model,
+                         bool scanning) {
+    Text(ui, Localized(c, "details.title", "Point details"));
+    if (model.phase != Phase::Ready || model.objects_total == 0) {
+        WrappedText(ui, Localized(c, "details.scan_first",
+            "Scan the current map to see point details"));
+        return;
+    }
+
+    const bool has_input_text = ui->struct_size >= offsetof(CabbirdUiServiceV1, input_text) +
+        sizeof(ui->input_text) && ui->input_text;
+    const bool has_selected = ui->struct_size >= offsetof(CabbirdUiServiceV1, button_selected) +
+        sizeof(ui->button_selected) && ui->button_selected;
+    auto filter_ptr = c.detail_filter.load(std::memory_order_acquire);
+    if (!filter_ptr) filter_ptr = std::make_shared<const DetailFilter>();
+    DetailFilter filter = *filter_ptr;
+    const auto apply = [&](DetailFilter next) {
+        c.detail_filter.store(std::make_shared<const DetailFilter>(std::move(next)),
+            std::memory_order_release);
+        c.detail_filter_dirty.store(true, std::memory_order_release);
+    };
+    const auto select_button = [&](std::string_view label, bool selected) {
+        return has_selected
+            ? ui->button_selected(ui->user, StringView(label), 0, 0, selected, !scanning) != 0
+            : ui->button_enabled(ui->user, StringView(label), 0, 0, !scanning) != 0;
+    };
+    const auto status_button = [&](DetailStatusFilter status, std::string_view key,
+                                   std::string_view fallback) {
+        const auto label = Localized(c, key, fallback);
+        if (select_button(label, filter.status == status)) {
+            auto next = filter;
+            next.status = status;
+            next.page = 0;
+            apply(std::move(next));
+        }
+        if (ui->same_line) ui->same_line(ui->user, 0, 6);
+    };
+    status_button(DetailStatusFilter::All, "details.filter.all", "All");
+    status_button(DetailStatusFilter::Complete, "details.filter.complete", "Complete");
+    status_button(DetailStatusFilter::Incomplete, "details.filter.incomplete", "Incomplete");
+    status_button(DetailStatusFilter::Unknown, "details.filter.unknown", "No record");
+    status_button(DetailStatusFilter::Failed, "details.filter.failed", "Failed");
+
+    const auto category_count = model.categories.size();
+    long current_category = -1;
+    if (!filter.category.empty()) {
+        for (std::size_t i = 0; i < model.categories.size(); ++i) {
+            if (model.categories[i].category == filter.category) {
+                current_category = static_cast<long>(i);
+                break;
+            }
+        }
+    }
+    if (current_category < 0) filter.category.clear();
+    const auto category_label = current_category >= 0
+        ? model.categories[static_cast<std::size_t>(current_category)].category
+        : Localized(c, "details.category.all", "All categories");
+    if (ui->button_enabled(ui->user,
+            StringView(Localized(c, "details.category_prev", "Prev category")), 0, 0,
+            !scanning && category_count > 0)) {
+        auto next = filter;
+        if (current_category < 0) current_category = static_cast<long>(category_count);
+        current_category = current_category <= 0 ? static_cast<long>(category_count) - 1
+                                                 : current_category - 1;
+        next.category = model.categories[static_cast<std::size_t>(current_category)].category;
+        next.page = 0;
+        apply(std::move(next));
+    }
+    if (ui->same_line) ui->same_line(ui->user, 0, 6);
+    if (ui->button_enabled(ui->user,
+            StringView(Localized(c, "details.category_next", "Next category")), 0, 0,
+            !scanning && category_count > 0)) {
+        auto next = filter;
+        if (current_category + 1 >= static_cast<long>(category_count)) next.category.clear();
+        else next.category = model.categories[static_cast<std::size_t>(current_category + 1)].category;
+        next.page = 0;
+        apply(std::move(next));
+    }
+    if (ui->same_line) ui->same_line(ui->user, 0, 6);
+    Text(ui, LocalizedFormat(c, "details.category.current", "Category: {0}",
+        {category_label}));
+
+    if (has_input_text) {
+        if (ui->input_text(ui->user,
+                StringView(Localized(c, "details.search", "Search name or APbetterMap ID")),
+                c.detail_search_buffer.data(), c.detail_search_buffer.size(), 0)) {
+            auto next = filter;
+            next.search = c.detail_search_buffer.data();
+            next.page = 0;
+            apply(std::move(next));
+        }
+    }
+
+    WrappedText(ui, LocalizedFormat(c, "details.summary",
+        "{0} matching \u00B7 page {1}/{2}",
+        {std::to_string(model.detail_total), std::to_string(model.detail_page + 1),
+         std::to_string(model.detail_pages)}));
+    WrappedText(ui, LocalizedFormat(c, "details.sync_summary",
+        "Synced {0} \u00B7 pending {1} \u00B7 rejected {2} \u00B7 failed {3} \u00B7 no token {4}",
+        {std::to_string(model.detail_synced), std::to_string(model.detail_pending),
+         std::to_string(model.detail_rejected), std::to_string(model.detail_failed),
+         std::to_string(model.detail_no_token)}));
+    if (ui->button_enabled(ui->user,
+            StringView(Localized(c, "details.page_prev", "Prev page")), 0, 0,
+            !scanning && model.detail_page > 0 && model.detail_pages > 1)) {
+        auto next = filter;
+        next.page = model.detail_page > 0 ? model.detail_page - 1 : 0;
+        apply(std::move(next));
+    }
+    if (ui->same_line) ui->same_line(ui->user, 0, 6);
+    if (ui->button_enabled(ui->user,
+            StringView(Localized(c, "details.page_next", "Next page")), 0, 0,
+            !scanning && model.detail_page + 1 < model.detail_pages)) {
+        auto next = filter;
+        next.page = model.detail_page + 1;
+        apply(std::move(next));
+    }
+    if (model.detail_total == 0) {
+        WrappedText(ui, Localized(c, "details.empty", "No points match the current filter"));
+        return;
+    }
+
+    const bool has_child = ui->struct_size >= offsetof(CabbirdUiServiceV1, begin_child) +
+        sizeof(ui->begin_child) && ui->begin_child && ui->end_child;
+    if (has_child) ui->begin_child(ui->user, StringView("apmap-details-scroll"), 0, 280, 0);
+    if (ui->begin_table(ui->user, StringView("apmap-details"), 7,
+                         CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0, 0)) {
+        const auto cell = [&](std::string_view value) {
+            ui->table_next_column(ui->user);
+            Text(ui, value);
+        };
+        ui->table_next_row(ui->user);
+        cell(Localized(c, "details.col.category", "Category"));
+        cell(Localized(c, "details.col.name", "Name"));
+        cell(Localized(c, "details.col.map_id", "Map ID"));
+        cell(Localized(c, "details.col.ap_id", "APbetterMap ID"));
+        cell(Localized(c, "details.col.status", "Status"));
+        cell(Localized(c, "details.col.sync", "Sync"));
+        cell(Localized(c, "details.col.source", "Source"));
+        for (const auto& row : model.details) {
+            ui->table_next_row(ui->user);
+            cell(row.category);
+            cell(row.name);
+            cell(row.map_id);
+            cell(row.ap_id);
+            cell(row.status);
+            cell(row.sync);
+            cell(row.source);
+        }
+        ui->end_table(ui->user);
+    }
+    if (has_child) ui->end_child(ui->user);
+}
+
 void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
@@ -1933,6 +2423,8 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
         } end{c};
         if (!visible) return;
 
+        if (c.detail_reset_requested.exchange(false, std::memory_order_acq_rel))
+            c.detail_search_buffer.fill('\0');
         const auto model = c.model.load(std::memory_order_acquire);
         const auto scanning = model && model->phase == Phase::Scanning;
 
@@ -2017,6 +2509,17 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                      std::to_string(model->points_total), std::to_string(model->complete),
                      std::to_string(model->incomplete), std::to_string(model->unknown),
                      std::to_string(model->unavailable)}));
+                if (model->unknown_no_record || model->unknown_not_active ||
+                    model->unknown_no_map_row || model->unknown_not_in_collection ||
+                    model->unknown_unclassified) {
+                    WrappedText(ui, LocalizedFormat(c, "stats.unknown_breakdown",
+                        "Server no-record reasons: server record {0} · inactive {1} · no map row {2} · not in collection {3} · unclassified {4}",
+                        {std::to_string(model->unknown_no_record),
+                         std::to_string(model->unknown_not_active),
+                         std::to_string(model->unknown_no_map_row),
+                         std::to_string(model->unknown_not_in_collection),
+                         std::to_string(model->unknown_unclassified)}));
+                }
                 if (model->child_chests_total &&
                     c.include_chests.load(std::memory_order_relaxed)) {
                     const auto unmatched = model->child_chests_total >
@@ -2043,6 +2546,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                 }
             }
             DrawCategoryTable(c, ui, *model);
+            DrawDetailsSection(c, ui, *model, scanning);
             if (!model->export_path.empty()) {
                 WrappedText(ui, LocalizedFormat(c, "export.json_path", "Progress JSON: {0}",
                     {model->export_path}));
@@ -2129,6 +2633,13 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
         if (model && !model->ap_filters_disabled.empty()) {
             WrappedText(ui, LocalizedFormat(c, "sync.layers",
                 "APbetterMap layers disabled: {0}", {model->ap_filters_disabled}));
+        }
+        if (model) {
+            WrappedText(ui, LocalizedFormat(c, "about.version",
+                "Plugin {0} · Cabbird {1} · Index {2}",
+                {model->plugin_version,
+                 model->cabbird_version.empty() ? std::string("-") : model->cabbird_version,
+                 model->index_source.empty() ? std::string("-") : model->index_source}));
         }
         if (ui->button_enabled(ui->user,
                 StringView(c.text.Label("action.diagnostics", "Export diagnostics",
@@ -2294,6 +2805,7 @@ void LoadApbetterMapProgress(Context& c) {
     c.ap_filters = std::move(filters);
     c.ap_lan_token = std::move(token);
     c.ap_lan_port = port;
+    ++c.apbettermap_generation;
     c.next_health_check = std::chrono::steady_clock::now() + std::chrono::seconds(5);
 }
 
@@ -2380,9 +2892,18 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         c->windows = Query<CabbirdWindowServiceV1>(host, CABBIRD_WINDOW_SERVICE_V1_ID);
         c->il2cpp = Query<CabbirdIl2CppServiceV1>(host, CABBIRD_IL2CPP_SERVICE_V1_ID);
         const auto* scheduler = Query<CabbirdSchedulerServiceV1>(host, CABBIRD_SCHEDULER_SERVICE_V1_ID);
+        c->detail_filter.store(std::make_shared<const DetailFilter>(), std::memory_order_release);
         c->config = Query<CabbirdConfigServiceV1>(host, CABBIRD_CONFIG_SERVICE_V1_ID);
         c->plugin_state = Query<CabbirdPluginStateServiceV1>(host, CABBIRD_PLUGIN_STATE_SERVICE_V1_ID);
         c->runtime_info = Query<CabbirdRuntimeInfoServiceV1>(host, CABBIRD_RUNTIME_INFO_SERVICE_V1_ID);
+        if (c->runtime_info && c->runtime_info->snapshot) {
+            CabbirdRuntimeInfoV1 info{sizeof(info)};
+            if (Succeeded(c->runtime_info->snapshot(c->runtime_info->user, &info))) {
+                c->cabbird_version = std::to_string(info.runtime_version_major) + "." +
+                    std::to_string(info.runtime_version_minor) + "." +
+                    std::to_string(info.runtime_version_patch);
+            }
+        }
         c->player = Query<CabbirdUnityPlayerServiceV1>(host, CABBIRD_UNITY_PLAYER_SERVICE_V1_ID);
         c->scheduler = scheduler;
         if (!HasUi(c->ui) || !c->windows || !c->windows->register_window || !c->windows->release_window ||

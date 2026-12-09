@@ -5,7 +5,7 @@
   "description": "Syncs permanent map exploration completion states to APbetterMap in real time; exports a progress JSON as fallback.",
   "author": "yyyy52",
   "license": "AGPL-3.0-only",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "entry": "plugin.dll",
   "api": {
     "major": 1,
